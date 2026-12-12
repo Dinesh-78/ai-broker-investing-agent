@@ -25,6 +25,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json --noCheck",
     "type-check": "tsc -p tsconfig.json --noEmit",
+    "demo": "bun scripts/demo.ts",
     "test": "vitest run --passWithNoTests",
     "test:coverage": "vitest run --coverage --passWithNoTests",
     "clean": "rm -rf dist coverage .turbo"

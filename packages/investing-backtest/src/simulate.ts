@@ -56,6 +56,7 @@ export function simulate(
   let winningTrades = 0;
   let losingTrades = 0;
   const trades: Trade[] = [];
+  const roundTripReturns: number[] = [];
   const equity: number[] = [];
 
   const sell = (bar: Bar) => {
@@ -64,6 +65,7 @@ export function simulate(
     const proceeds = shares * price - sellFee;
     cash += proceeds;
     trades.push({ side: "SELL", date: bar.date, price, shares, fee: sellFee });
+    roundTripReturns.push((proceeds - entryCost) / entryCost);
     if (proceeds > entryCost) winningTrades++;
     else if (proceeds < entryCost) losingTrades++;
     shares = 0;
@@ -104,6 +106,7 @@ export function simulate(
     // Start from the opening capital so the first fill's fee and slippage count.
     sharpeRatio: annualizedSharpe([initialCapital, ...equity]),
     trades,
+    roundTripReturns,
   };
 }
 

@@ -23,15 +23,15 @@
 3. **Windows-Only Python Dependency (`pywin32==311`):** `third-party-trading-bots/Polymarket-BTC-15-Minute-Trading-Bot` specifies `pywin32==311` and `nautilus_trader`, blocking native installation and `--test-mode` execution on Linux (`unsupported-runtime`).
 4. **Missing Generated SDK Artifact (`pmxt_internal`):** `third-party-trading-bots/polymarket-exec-api` (Python `pmxt` 2.17.1) lacks the generated `pmxt_internal` module, failing native import with `ModuleNotFoundError`.
 5. **Pre-existing `tsc` & Packaging Gaps in `packages/investing`:** `tsc --noEmit` exits 2 with pre-existing diagnostics (86 in source, 77 in test/example scope); `vite build` exits 0 but advertised subpath JS targets are missing and `import("investing")` fails with `e.inherits is not a function`, so tests and `ai-broker-web` import directly from source leaves.
-6. **Runtime & Credential Isolation:** `packages/investing/src/strategy-signals/` is pure TypeScript with no Node-only APIs, but no Cloudflare Workers runtime test has been executed; all integrated demos and backtests run strictly offline/paper with no live broker, wallet, or LLM credentials required.
+6. **Runtime & Credential Isolation:** `packages/investing-strategy-signals/src/` is pure TypeScript with no Node-only APIs, but no Cloudflare Workers runtime test has been executed; all integrated demos and backtests run strictly offline/paper with no live broker, wallet, or LLM credentials required.
 
 ---
 
 ## 2. Inventory of `third-party-trading-bots/` (All 10 Folders)
 
-All 10 vendored folders were assessed natively (where runnable) and integrated into `packages/investing/src/strategy-signals/` via pure TypeScript ports, independent reimplementations, or venue/data mappings—never by importing or spawning the upstream Python/Rust/Node processes at runtime.
+All 10 vendored folders were assessed natively (where runnable) and integrated into `packages/investing-strategy-signals/src/` via pure TypeScript ports, independent reimplementations, or venue/data mappings—never by importing or spawning the upstream Python/Rust/Node processes at runtime.
 
-| # | Folder | Format / Runtime | Entry Points | Inputs / Outputs | Providers / APIs / Credentials | Outdated / Incomplete Components | Reuse vs Adapter | Connection to `packages/investing/src/strategy-signals/` |
+| # | Folder | Format / Runtime | Entry Points | Inputs / Outputs | Providers / APIs / Credentials | Outdated / Incomplete Components | Reuse vs Adapter | Connection to `packages/investing-strategy-signals/src/` |
 |---|---|---|---|---|---|---|---|---|
 | 1 | `kalshi-bot-api` | Python >=3.9 SDK (`pykalshi` 0.3.6) | `pykalshi.KalshiClient`, `pykalshi/models.py`, `examples/momentum_bot.py` | REST/WS market models, `yes_bid`/`yes_ask`/`no_bid`/`no_ask` (cents & 2026 `*_dollars` strings) → directional BUY/SELL | Kalshi REST/WS (`KALSHI_API_KEY_ID`, `KALSHI_PRIVATE_KEY_PATH`) | SDK only, not an autonomous portfolio manager; Python auth/net incompatible with Bun/Workers | **Port + Venue Adapter** | `sources/kalshi-momentum.ts`, `sources/spread-aware-momentum.ts`, `venues/kalshi-venue-mapping.ts` |
 | 2 | `Kalshi-Vibe-Bot` | Python FastAPI + SQLite + frontend | `backend/run.py`, `backend/src/bot/loop.py`, `backend/src/decision_engine/` | Market quotes, LLM forecasts → edge/calibration-filtered decisions & Kelly sizing | Kalshi REST, Gemini, xAI (`KALSHI_API_KEY`, `GEMINI_API_KEY`, `XAI_API_KEY`) | Paper mode still needs live market feeds; FastAPI/SQLite/scheduler excluded | **Port** (decision & guard math) | `sources/kalshi-vibe.ts`, `sources/kalshi-vibe-guards.ts` |
@@ -51,7 +51,7 @@ All 10 vendored folders were assessed natively (where runnable) and integrated i
 ### Unified Strategy Selector & Transparency
 - **`GET /api/strategies`** (`apps/ai-broker-web/app/api/strategies/route.ts`) returns:
   - **26 built-in `indicatorts` equity strategies** (`backtestable: true`)
-  - **8 registered third-party sources** from `registeredSources` (`packages/investing/src/strategy-signals/registry.ts`) with full provenance (`upstreamRepo`, `license`, `fidelity`, `venue`, `backtest`) and `unsupportedReason` when `backtest !== 'daily-bars'`
+  - **8 registered third-party sources** from `registeredSources` (`packages/investing-strategy-signals/src/registry.ts`) with full provenance (`upstreamRepo`, `license`, `fidelity`, `venue`, `backtest`) and `unsupportedReason` when `backtest !== 'daily-bars'`
   - **TradingView Pine scripts** (`backtestable: false`, offline conversion only)
 - **Unified Selector UI** (`apps/ai-broker-web/components/investing/tabs/strategies-tab.tsx`):
   - Renders built-in equity strategies and third-party bots in a single grid with `Available`, `Unsupported (<venue>)`, or `Advisory Only` badges.
@@ -60,19 +60,21 @@ All 10 vendored folders were assessed natively (where runnable) and integrated i
 ### Backtest Engine Parity & Offline Demo Mode
 - **Request Validation (`apps/ai-broker-web/lib/backtest-request.ts`):** Pure, I/O-free `validateBacktestRequest` validates `symbol`, `startDate < endDate`, `initialCapital`, `strategyIds`, `feeBps` (`0–1000`), `slippageBps` (`0–1000`), `positionSizePercent` (`1–100`), and `demoMode` (`boolean`), returning structured `400` errors before any market data fetch.
 - **Execution & Cost Parity (`apps/ai-broker-web/app/api/backtest-technical/route.ts`):**
+  - *Superseded (see [backtest-integration-audit.md](backtest-integration-audit.md)):* the route no longer simulates trades. Every strategy runs through `runBacktests` and `simulate` in `packages/investing-backtest`, and position size is a share of available cash. The three bullets below describe the earlier route.
   - `calculateMetrics` applies `slippageBps` to execution prices (`price * (1 ± slippageRate)`), `feeBps` to trade notional, and `positionSizePercent` to cap deployable cash per entry (`Math.min(cash, initialCapital * sizeRatio)`).
   - Computes `finalValue`, `totalReturn`, `totalReturnPercent`, `winRate`, `sharpeRatio`, `maxDrawdown`, and `computeForecasterTrustScore` (`TRUST_MIN_TRADES = 25`).
   - Walk-forward replay (`replayDailyActions`) runs `hedge-fund-technicals` over daily bars with a 127-bar warmup and 252-bar trailing window.
 - **Deterministic Fixture-Backed Demo Mode & Fallback:**
-  - When `demoMode: true`, `generateDeterministicBars(symbol, startDate, endDate)` synthesizes reproducible weekday OHLCV bars seeded by `symbol` without calling `yahooFinance.getHistorical`.
-  - When `demoMode: false` and `yahooFinance.getHistorical` rejects or returns empty/`{ success: false }`, the route gracefully falls back to `generateDeterministicBars` instead of failing with `500`.
+  - *Superseded (see [backtest-integration-audit.md](backtest-integration-audit.md)):* the route no longer generates bars.
+  - When `demoMode: true`, bars come from the daily data recorded in `investing-backtest` (AAPL, MSFT, SPY, 2022-01-03 to 2024-12-31) via `loadFixtureBars`. Any other symbol or range returns `422` with the recorded symbols listed.
+  - When `demoMode: false` and Yahoo Finance rejects or returns no bars, the route returns `502` with the cause and a hint to use demo mode. Every successful response carries `dataSource: "live" | "fixture"`.
 
 ### Separation from Live Order Execution
 - Backtesting (`POST /api/backtest-technical` and `validateBacktestRequest`) is strictly read-only and stateless: it never touches broker credentials, Alpaca/Polymarket/Kalshi clients, or order-submission endpoints.
 - Event-contract execution in `packages/investing` uses `MockVenue` and `InMemoryPaperExecutor` with explicit whole-cent integer pricing, caller-owned `AccountSnapshot`s, and opt-in `RiskLimits` (`takerFeeBps`, `maxKellyFraction`, `minNetEdgeCents`, `maxQuoteAgeMs`).
 
 ### Normalized Agent Pipeline Outputs
-All third-party sources in `packages/investing/src/strategy-signals/types.ts` emit a uniform contract before reaching risk checks or execution:
+All third-party sources in `packages/investing-strategy-signals/src/types.ts` emit a uniform contract before reaching risk checks or execution:
 - **`NormalizedSignal`:** `{ sourceId, upstream, kind ('signal' | 'recommendation' | 'order' | 'portfolio'), instrument (equity | event), action, confidence, reasoning, asOf, probability? (strictly P(YES)), order?, targets?, sizing?, evidence? }`
 - **`TradeProposal`:** `{ proposalId, sourceId, instrument, action, outcome?, limitPriceCents?, quantity, asOf }`
 - **`ExecutionApproval`:** `{ proposal, finalQuantity, verdict (RiskVerdict), judge (JudgeDecision: PROCEED | BLOCK | REDUCE), fundManager (FundManagerApproval: APPROVE | REJECT | MODIFY), reasons }`
@@ -81,7 +83,7 @@ All third-party sources in `packages/investing/src/strategy-signals/types.ts` em
 
 ## 4. Novel Indicator: Adaptive Efficiency & Volatility-Normalized Conviction Index (AEVCI)
 
-Implemented in `packages/investing/src/stocks/strategies/adaptive-efficiency-conviction.ts` and wired into `apps/ai-broker-web/lib/technical-strategies.ts` and `apps/ai-broker-web/lib/custom-backtest-strategies.ts` (`adaptive-efficiency-conviction`):
+Implemented in `packages/investing-stocks/src/strategies/adaptive-efficiency-conviction.ts` and wired into `apps/ai-broker-web/lib/technical-strategies.ts` and `apps/ai-broker-web/lib/custom-backtest-strategies.ts` (`adaptive-efficiency-conviction`):
 
 - **Motivation:** Standard oscillators (MACD, RSI, fixed EMA crossovers) whipsaw in sideways markets because they ignore path efficiency and volatility regimes.
 - **Formulation (Strictly Causal, Zero Look-Ahead):**
@@ -89,4 +91,4 @@ Implemented in `packages/investing/src/stocks/strategies/adaptive-efficiency-con
   2. **Volatility-Normalized Drift ($Z_t$):** $(C_t - \text{EMA}_N(C_t)) / \text{ATR}_N(t)$ normalizes price impulse by current volatility.
   3. **Regime-Adaptive Smoothing ($S_t$):** Smooths $ER_t \cdot Z_t$ with $\alpha_t = \alpha_{\text{fast}} ER_t + \alpha_{\text{slow}}(1 - ER_t)$ so the signal responds rapidly in clean trends and dampens noise in chop.
   4. **Execution Rules:** Enters long when $S_t$ crosses above $+0.35$ with $ER_t \ge 0.30$; exits on momentum reversal ($S_t < -0.10$) or a $2.5\times\text{ATR}$ trailing stop.
-- **Verification:** Covered by `packages/investing/test/adaptive-efficiency-conviction.test.ts` (causality/zero look-ahead, chop rejection, trend entry, ATR trailing stop exit, and invalid bar handling) and integrated into `/api/strategies` and `/api/backtest-technical`.
+- **Verification:** Covered by `packages/investing-stocks/test/adaptive-efficiency-conviction.test.ts` (causality/zero look-ahead, chop rejection, trend entry, ATR trailing stop exit, and invalid bar handling) and integrated into `/api/strategies` and `/api/backtest-technical`.

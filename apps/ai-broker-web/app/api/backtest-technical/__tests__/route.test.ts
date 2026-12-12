@@ -1,36 +1,70 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const { mockStrategies } = vi.hoisted(() => {
-  const strategy = (name: string, actions: number[]) => ({
+// Stand-in strategies for the engine's catalog. Each returns one action per
+// bar whatever the history length, so the same stubs work on the three-bar
+// series below and on recorded fixtures.
+const { stubs } = vi.hoisted(() => {
+  const stub = (
+    id: string,
+    name: string,
+    pattern: (n: number) => number[],
+    params: { id: string; label: string; default: number; min: number; max: number }[] = [],
+  ) => ({
+    id,
     name,
-    strategy: vi.fn(() => actions),
+    description: `${name} (test stub)`,
+    provider: "builtin" as const,
+    assetClasses: ["equity" as const],
+    minBars: 1,
+    params,
+    signals: vi.fn((bars: unknown[], _params?: Record<string, number>) => pattern(bars.length)),
   });
+  const series = (n: number, at: Record<number, number>) =>
+    Array.from({ length: n }, (_, i) => at[i] ?? 0);
 
   return {
-    mockStrategies: [
-      strategy("Buy Hold", [1, 0, -1]),
-      strategy("MACD Strategy", [0, 1, -1]),
-      strategy("Bollinger Bands", [1, -1, 0]),
+    stubs: {
+      buyHold: stub("buy-hold", "Buy Hold", (n) => series(n, { 0: 1, [n - 1]: -1 })),
+      macd: stub("macd", "MACD Strategy", (n) => series(n, { 1: 1, [n - 1]: -1 }), [
+        { id: "fast", label: "Fast EMA", default: 12, min: 2, max: 50 },
+      ]),
+      bollinger: stub("bollinger-bands", "Bollinger Bands", (n) => series(n, { 0: 1, 1: -1 })),
+      broken: stub("broken", "Broken strategy", () => {
+        throw new Error("indicator blew up");
+      }),
+    },
+  };
+});
+
+// Keep the real engine, fixtures and third-party ports; replace only the
+// indicatorts catalog entries with the stubs above.
+vi.mock("investing-backtest", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("investing-backtest")>();
+  return {
+    ...actual,
+    BACKTEST_CATALOG: [
+      stubs.buyHold,
+      stubs.macd,
+      stubs.bollinger,
+      stubs.broken,
+      actual.hedgeFundTechnicals,
+      actual.kalshiMomentum,
     ],
   };
 });
 
-vi.mock("indicatorts", () => ({
-  STRATEGY_INFOS: mockStrategies,
-  backtest: vi.fn((_asset, strategies) =>
-    strategies.map((info: unknown) => ({ info })),
-  ),
-}));
-
-vi.mock("investing-stocks", () => ({
+vi.mock("investing-stocks", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("investing-stocks")>()),
   yahooFinance: {
     getHistorical: vi.fn(),
   },
 }));
 
 import { yahooFinance } from "investing-stocks";
-import { POST } from "../route";
-import reference from "investing-strategy-signals/test/strategy-signals/golden/hedge-fund-technicals-reference.json";
+import { GET, POST } from "../route";
+// The package exports only its entry point, so read the test-only golden file
+// through the `@/packages/` alias in vitest.config.ts.
+import reference from "@/packages/investing-strategy-signals/test/strategy-signals/golden/hedge-fund-technicals-reference.json";
 
 const mockGetHistorical = yahooFinance.getHistorical as unknown as ReturnType<
   typeof vi.fn
@@ -57,18 +91,19 @@ const request = (strategyIds: string[]) =>
 beforeEach(() => {
   vi.clearAllMocks();
   vi.spyOn(console, "log").mockImplementation(() => {});
+  vi.spyOn(console, "error").mockImplementation(() => {});
   mockGetHistorical.mockResolvedValue({ success: true, data: prices });
 });
 
 describe("POST /api/backtest-technical strategy selection", () => {
-  it("maps selected short IDs to exact library strategy names", async () => {
+  it("runs only the selected strategies, by their short IDs", async () => {
     const response = await POST(request(["macd", "bollinger-bands"]) as never);
     const body = await response.json();
 
     expect(response.status).toBe(200);
-    expect(mockStrategies[0].strategy).not.toHaveBeenCalled();
-    expect(mockStrategies[1].strategy).toHaveBeenCalledTimes(1);
-    expect(mockStrategies[2].strategy).toHaveBeenCalledTimes(1);
+    expect(stubs.buyHold.signals).not.toHaveBeenCalled();
+    expect(stubs.macd.signals).toHaveBeenCalledTimes(1);
+    expect(stubs.bollinger.signals).toHaveBeenCalledTimes(1);
     expect(
       body.results
         .map((result: { strategyId: string }) => result.strategyId)
@@ -81,8 +116,8 @@ describe("POST /api/backtest-technical strategy selection", () => {
     const body = await response.json();
 
     expect(response.status).toBe(200);
-    expect(mockStrategies[1].strategy).toHaveBeenCalledTimes(1);
-    expect(mockStrategies[2].strategy).not.toHaveBeenCalled();
+    expect(stubs.macd.signals).toHaveBeenCalledTimes(1);
+    expect(stubs.bollinger.signals).not.toHaveBeenCalled();
     expect(body.results).toHaveLength(1);
     expect(body.results[0]).toMatchObject({
       strategyId: "macd",
@@ -106,7 +141,15 @@ describe("POST /api/backtest-technical strategy selection", () => {
     ]);
   });
 
-  it("replays hedge-fund technicals walk-forward over the fetched daily bars", async () => {
+  it("explains why a prediction-market strategy in the catalog cannot run on a stock", async () => {
+    const body = await (await POST(request(["kalshi-momentum", "macd"]) as never)).json();
+    expect(body.results.map((r: { strategyId: string }) => r.strategyId)).toEqual(["macd"]);
+    expect(body.skipped).toEqual([
+      { strategyId: "kalshi-momentum", reason: expect.stringMatching(/prediction-market|binary/i) },
+    ]);
+  });
+
+  it("runs hedge-fund technicals walk-forward over the fetched daily bars", async () => {
     const up = reference.cases.find((c) => c.name === "up")!.bars;
     mockGetHistorical.mockResolvedValue({ success: true, data: up });
     const body = await (await POST(request(["hedge-fund-technicals"]) as never)).json();
@@ -124,34 +167,84 @@ describe("POST /api/backtest-technical strategy selection", () => {
     expect(Date.parse(result.signals[0].date)).toBeGreaterThanOrEqual(Date.parse(up[126].date));
   });
 
-  it("holds through warmup on a short history", async () => {
+  it("reports too short a history as unavailable instead of a zero-trade result", async () => {
     const body = await (await POST(request(["hedge-fund-technicals"]) as never)).json();
-    expect(body.results[0]).toMatchObject({ totalTrades: 0, totalReturn: 0 });
-  });
-
-  it("skips a replay whose bars are invalid instead of failing the request", async () => {
-    mockGetHistorical.mockResolvedValue({
-      success: true,
-      data: prices.map((p, i) => (i === 1 ? { ...p, volume: null } : p)),
-    });
-    const response = await POST(request(["hedge-fund-technicals", "macd"]) as never);
-    const body = await response.json();
-    expect(response.status).toBe(200);
-    expect(body.results.map((r: { strategyId: string }) => r.strategyId)).toEqual(["macd"]);
+    expect(body.results).toEqual([]);
     expect(body.skipped).toEqual([
-      { strategyId: "hedge-fund-technicals", reason: expect.stringMatching(/^failed: invalid technicals volume/) },
+      { strategyId: "hedge-fund-technicals", reason: "Needs at least 127 daily bars; the selected range has 3." },
     ]);
   });
 
-  it("runs all registered library strategies when no IDs are supplied", async () => {
-    const response = await POST(request([]) as never);
+  it("reports a strategy that throws as failed while the others complete", async () => {
+    const response = await POST(request(["broken", "macd", "buy-hold"]) as never);
+    const body = await response.json();
 
     expect(response.status).toBe(200);
-    // Each strategy runs exactly once: the route no longer pre-runs them all
-    // through indicatorts' backtest() just to rank them.
-    for (const info of mockStrategies) {
-      expect(info.strategy).toHaveBeenCalledTimes(1);
+    expect(body.results.map((r: { strategyId: string }) => r.strategyId).sort()).toEqual(["buy-hold", "macd"]);
+    expect(body.skipped).toEqual([{ strategyId: "broken", reason: "failed: indicator blew up" }]);
+  });
+
+  it("runs every catalog strategy once when no IDs are supplied, and explains the rest", async () => {
+    const response = await POST(request([]) as never);
+    const body = await response.json();
+
+    expect(response.status).toBe(200);
+    for (const stub of [stubs.buyHold, stubs.macd, stubs.bollinger, stubs.broken]) {
+      expect(stub.signals).toHaveBeenCalledTimes(1);
     }
+    const skippedIds = body.skipped.map((s: { strategyId: string }) => s.strategyId);
+    // Unsupported, too-short and failed strategies are listed, never dropped.
+    expect(skippedIds).toEqual(
+      expect.arrayContaining(["broken", "kalshi-momentum", "hedge-fund-technicals", "ema-crossover"]),
+    );
+  });
+});
+
+describe("GET /api/backtest-technical", () => {
+  it("lists every catalog strategy with its stock availability, params, costs and demo symbols", async () => {
+    const body = await (await GET()).json();
+
+    const byId = Object.fromEntries(body.strategies.map((s: { id: string }) => [s.id, s]));
+    expect(byId.macd).toMatchObject({
+      name: "MACD Strategy",
+      params: [{ id: "fast", default: 12, min: 2, max: 50 }],
+      availability: { available: true },
+    });
+    expect(byId["hedge-fund-technicals"].name).toBe("Hedge-fund technicals (ai-hedge-fund)");
+    expect(byId["kalshi-momentum"].availability).toMatchObject({ available: false, reason: "unsupported-asset" });
+    expect(byId["ema-crossover"]).toMatchObject({ minBars: 201, availability: { available: true } });
+    // Signal functions are not serialised.
+    expect(byId.macd).not.toHaveProperty("signals");
+    expect(body.defaultCosts).toEqual({ feeBps: 5, slippageBps: 5, positionSizePct: 100 });
+    expect(body.costLimits.feeBps).toEqual({ min: 0, max: 500 });
+    expect(body.fixtureSymbols).toEqual(["AAPL", "MSFT", "SPY"]);
+  });
+});
+
+describe("POST /api/backtest-technical strategy parameters", () => {
+  it("passes overrides to the strategy, clamped to its declared range", async () => {
+    const response = await POST(
+      new Request("http://localhost/api/backtest-technical", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          symbol: "AAPL",
+          startDate: "2024-01-01",
+          endDate: "2024-01-05",
+          strategyIds: ["macd", "buy-hold"],
+          params: { macd: { fast: 99, unknown: 3 } },
+        }),
+      }) as never,
+    );
+
+    expect(response.status).toBe(200);
+    expect(stubs.macd.signals).toHaveBeenCalledWith(expect.any(Array), { fast: 50 });
+    expect(stubs.buyHold.signals).toHaveBeenCalledWith(expect.any(Array), {});
+  });
+
+  it("uses each param's default when no override is sent", async () => {
+    await POST(request(["macd"]) as never);
+    expect(stubs.macd.signals).toHaveBeenCalledWith(expect.any(Array), { fast: 12 });
   });
 });
 
@@ -234,8 +327,10 @@ describe("POST /api/backtest-technical enhanced capabilities", () => {
   });
 
   it("limits capital deployed per trade when positionSizePercent is below 100", async () => {
-    const fullRes = await postJson({ strategyIds: ["buy-hold"], positionSizePercent: 100 });
-    const halfRes = await postJson({ strategyIds: ["buy-hold"], positionSizePercent: 50 });
+    // Zero costs, so the expected values are exact multiples of the price move.
+    const noCosts = { feeBps: 0, slippageBps: 0 };
+    const fullRes = await postJson({ strategyIds: ["buy-hold"], positionSizePercent: 100, ...noCosts });
+    const halfRes = await postJson({ strategyIds: ["buy-hold"], positionSizePercent: 50, ...noCosts });
 
     expect(fullRes.status).toBe(200);
     expect(halfRes.status).toBe(200);
@@ -249,9 +344,9 @@ describe("POST /api/backtest-technical enhanced capabilities", () => {
     expect(half.results[0].totalReturn).toBeLessThan(full.results[0].totalReturn);
   });
 
-  it("returns deterministic results in demoMode without calling yahooFinance.getHistorical", async () => {
+  it("runs demoMode on recorded fixture bars, deterministically and offline", async () => {
     const payload = {
-      symbol: "NVDA",
+      symbol: "AAPL",
       startDate: "2024-01-01",
       endDate: "2024-03-01",
       strategyIds: ["macd"],
@@ -269,25 +364,62 @@ describe("POST /api/backtest-technical enhanced capabilities", () => {
     const body2 = await res2.json();
 
     expect(body1.demoMode).toBe(true);
+    expect(body1.dataSource).toBe("fixture");
     expect(body1.results).toHaveLength(1);
     expect(body1.results).toEqual(body2.results);
+    // Signals land on real recorded trading days, not generated calendar days.
+    const days = body1.results[0].signals.map((s: { date: string }) => s.date.slice(0, 10));
+    expect(days.length).toBeGreaterThan(0);
+    for (const day of days) {
+      expect(day >= "2024-01-02" && day <= "2024-03-01").toBe(true);
+    }
   });
 
-  it("falls back to deterministic fixture bars when yahooFinance.getHistorical rejects or fails", async () => {
+  it("refuses demoMode for a symbol with no recording instead of inventing bars", async () => {
+    const res = await postJson({ symbol: "NVDA", strategyIds: ["macd"], demoMode: true });
+
+    expect(res.status).toBe(422);
+    const body = await res.json();
+    expect(body.success).toBe(false);
+    expect(body.error).toContain("no recorded data for NVDA");
+    expect(body.fixtureSymbols).toEqual(["AAPL", "MSFT", "SPY"]);
+    expect(body.results).toBeUndefined();
+    expect(mockGetHistorical).not.toHaveBeenCalled();
+  });
+
+  it("refuses demoMode outside the recorded date range", async () => {
+    const res = await postJson({ startDate: "2019-01-01", endDate: "2019-06-01", strategyIds: ["macd"], demoMode: true });
+
+    expect(res.status).toBe(422);
+    expect((await res.json()).error).toContain("between 2019-01-01 and 2019-06-01");
+  });
+
+  it("returns an error, never substitute prices, when live data rejects or fails", async () => {
     mockGetHistorical.mockRejectedValueOnce(new Error("network down"));
     const rejectedRes = await postJson({ strategyIds: ["macd"] });
-    expect(rejectedRes.status).toBe(200);
+    expect(rejectedRes.status).toBe(502);
     const rejectedBody = await rejectedRes.json();
-    expect(rejectedBody.success).toBe(true);
-    expect(rejectedBody.results).toHaveLength(1);
+    expect(rejectedBody.success).toBe(false);
+    expect(rejectedBody.error).toContain("network down");
+    expect(rejectedBody.error).toContain("demo mode");
+    expect(rejectedBody.results).toBeUndefined();
 
     mockGetHistorical.mockResolvedValueOnce({ success: false });
     const failedRes = await postJson({ strategyIds: ["macd"] });
-    expect(failedRes.status).toBe(200);
-    const failedBody = await failedRes.json();
-    expect(failedBody.success).toBe(true);
-    expect(failedBody.results).toHaveLength(1);
-    expect(failedBody.results).toEqual(rejectedBody.results);
+    expect(failedRes.status).toBe(502);
+    expect((await failedRes.json()).results).toBeUndefined();
+
+    mockGetHistorical.mockResolvedValueOnce({ success: true, data: [] });
+    const emptyRes = await postJson({ strategyIds: ["macd"] });
+    expect(emptyRes.status).toBe(502);
+    expect((await emptyRes.json()).error).toContain("returned no bars");
+  });
+
+  it("labels live results with dataSource 'live'", async () => {
+    const res = await postJson({ strategyIds: ["buy-hold"] });
+
+    expect(res.status).toBe(200);
+    expect((await res.json()).dataSource).toBe("live");
   });
 
   it("reports explicit unsupported/advisory reasons for non-equity bots while completing valid equity strategies", async () => {

@@ -1,46 +1,36 @@
 /**
- * Adapters that let the technical backtest route run the strategies ported in
- * `packages/investing/src/stocks/strategies` alongside the `indicatorts` ones.
+ * Catalog entries for the strategies in `investing-stocks/src/strategies`, so
+ * the backtest route runs them through the same `investing-backtest` engine
+ * and cost model as every other strategy.
  *
- * Each adapter turns OHLC bars into the same action array `indicatorts`
- * strategies return: `1` = buy, `-1` = sell, `0` = hold. The backtest in
- * `app/api/backtest-technical/route.ts` is long-only, so only long entries and
- * long exits become actions.
+ * Each entry only turns OHLC bars into per-bar actions: `1` = buy, `-1` =
+ * sell, `0` = hold. Fills, fees, slippage and sizing happen in
+ * `investing-backtest`'s `simulate`. The engine is long-only, so only long
+ * entries and long exits become actions.
+ *
+ * They are composed here rather than added to `BACKTEST_CATALOG` because
+ * `investing-stocks` depends on `investing-db` and the data providers, which
+ * the backtest package should not pull in.
  */
-import { evaluateBbRsiBreakout } from 'investing-stocks'
-import { evaluateEmaCrossover } from 'investing-stocks'
-import { evaluateAevciStrategy } from 'investing-stocks'
+import { evaluateAevciStrategy, evaluateBbRsiBreakout, evaluateEmaCrossover } from 'investing-stocks'
+import type { Action, Bar, BacktestStrategy } from 'investing-backtest'
 import { CUSTOM_TECHNICAL_STRATEGIES } from '@/lib/technical-strategies'
 
-export interface BacktestAsset {
-  dates: Date[]
-  openings: number[]
-  closings: number[]
-  highs: number[]
-  lows: number[]
-  volumes: number[]
-}
-
-export interface CustomBacktestStrategy {
-  id: string
-  name: string
-  strategy: (asset: BacktestAsset) => number[]
-}
-
-function toBars(asset: BacktestAsset) {
-  return asset.dates.map((date, i) => ({
-    date: date.toISOString(),
-    close: asset.closings[i],
-    high: asset.highs[i],
-    low: asset.lows[i],
+/** The bar shape the investing-stocks evaluators read. */
+function toStockBars(bars: Bar[]) {
+  return bars.map((bar) => ({
+    date: `${bar.date}T00:00:00.000Z`,
+    close: bar.close,
+    high: bar.high,
+    low: bar.low,
   }))
 }
 
+const fromSignal = (action: string): Action => (action === 'BUY' ? 1 : action === 'SELL' ? -1 : 0)
+
 /** EMA 9/20 crossover with a 200 EMA trend filter. Already long-only. */
-function emaCrossoverActions(asset: BacktestAsset): number[] {
-  return evaluateEmaCrossover(toBars(asset)).map((signal) =>
-    signal.action === 'BUY' ? 1 : signal.action === 'SELL' ? -1 : 0,
-  )
+function emaCrossoverActions(bars: Bar[]): Action[] {
+  return evaluateEmaCrossover(toStockBars(bars)).map((signal) => fromSignal(signal.action))
 }
 
 /**
@@ -49,9 +39,9 @@ function emaCrossoverActions(asset: BacktestAsset): number[] {
  * tells a long entry or exit apart from a short entry or cover. Only the long
  * leg is kept; short entries and covers become holds.
  */
-function bbRsiBreakoutActions(asset: BacktestAsset): number[] {
+function bbRsiBreakoutActions(bars: Bar[]): Action[] {
   let position: 'none' | 'long' | 'short' = 'none'
-  return evaluateBbRsiBreakout(toBars(asset)).map((signal) => {
+  return evaluateBbRsiBreakout(toStockBars(bars)).map((signal): Action => {
     if (signal.action === 'BUY') {
       if (position === 'none') {
         position = 'long'
@@ -73,21 +63,30 @@ function bbRsiBreakoutActions(asset: BacktestAsset): number[] {
 }
 
 /** Adaptive Efficiency & Volatility-Normalized Conviction Index (AEVCI). Long-only. */
-function aevciActions(asset: BacktestAsset): number[] {
-  return evaluateAevciStrategy(toBars(asset)).map((signal) =>
-    signal.action === 'BUY' ? 1 : signal.action === 'SELL' ? -1 : 0,
-  )
+function aevciActions(bars: Bar[]): Action[] {
+  return evaluateAevciStrategy(toStockBars(bars)).map((signal) => fromSignal(signal.action))
 }
 
-const ACTIONS_BY_ID: Record<string, (asset: BacktestAsset) => number[]> = {
-  'ema-crossover': emaCrossoverActions,
-  'bb-rsi-breakout': bbRsiBreakoutActions,
-  'adaptive-efficiency-conviction': aevciActions,
+/** Signal function and warmup per strategy. Warmup is the longest lookback plus one bar. */
+const RUNNERS: Record<string, { signals: (bars: Bar[]) => Action[]; minBars: number }> = {
+  'ema-crossover': { signals: emaCrossoverActions, minBars: 201 },
+  'bb-rsi-breakout': { signals: bbRsiBreakoutActions, minBars: 31 },
+  'adaptive-efficiency-conviction': { signals: aevciActions, minBars: 15 },
 }
 
-export const CUSTOM_BACKTEST_STRATEGIES: readonly CustomBacktestStrategy[] =
-  CUSTOM_TECHNICAL_STRATEGIES.map(({ id, name }) => ({
-    id,
-    name,
-    strategy: ACTIONS_BY_ID[id],
-  }))
+export const CUSTOM_BACKTEST_STRATEGIES: readonly BacktestStrategy[] = CUSTOM_TECHNICAL_STRATEGIES.map(
+  ({ id, name, description }) => {
+    const runner = RUNNERS[id]
+    if (!runner) throw new Error(`No backtest runner for custom strategy "${id}"`)
+    return {
+      id,
+      name,
+      description,
+      provider: 'builtin',
+      assetClasses: ['equity'],
+      minBars: runner.minBars,
+      params: [],
+      signals: (bars) => runner.signals(bars),
+    }
+  },
+)

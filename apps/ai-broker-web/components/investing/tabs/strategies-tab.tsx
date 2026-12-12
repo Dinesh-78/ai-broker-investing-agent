@@ -102,6 +102,16 @@ const BUILTIN_STRATEGIES: Strategy[] = BACKTESTABLE_STRATEGIES.map(({ id, name, 
 const isBacktestable = (strategy: Strategy) =>
   BACKTESTABLE_STRATEGY_IDS.has(strategy.id) || strategy.backtestable === true
 
+/** A strategy setting as GET /api/backtest-technical describes it. */
+interface StrategyParamDef {
+  id: string
+  label: string
+  default: number
+  min: number
+  max: number
+  step?: number
+}
+
 function TrustScoreBadge({ result }: { result: BacktestResult }) {
   if (result.trustScore === null || result.trustScore === undefined) {
     return (
@@ -161,12 +171,33 @@ export function StrategiesTab({ symbol: symbolProp }: StrategiesTabProps = {}) {
     startDate: '2022-01-01',
     endDate: '2024-12-01',
     initialCapital: 100000,
+    // Applied identically to every strategy so results compare fairly.
+    // Same defaults as investing-backtest's DEFAULT_COSTS.
+    feeBps: 5,
+    slippageBps: 5,
+    positionSizePercent: 100,
   })
   const [selectedStrategies, setSelectedStrategies] = useState<string[]>([])
   const [backtestResults, setBacktestResults] = useState<BacktestResult[]>([])
   const [isBacktesting, setIsBacktesting] = useState(false)
   const [backtestError, setBacktestError] = useState<string | null>(null)
   const [backtestSkipped, setBacktestSkipped] = useState<{ strategyId: string; reason: string }[]>([])
+  // Demo mode runs on bars recorded in investing-backtest; no network needed.
+  const [demoMode, setDemoMode] = useState(false)
+  const [backtestDataSource, setBacktestDataSource] = useState<'live' | 'fixture' | null>(null)
+  // Tunable settings per strategy, from GET /api/backtest-technical, and the user's values.
+  const [strategyParamDefs, setStrategyParamDefs] = useState<Record<string, StrategyParamDef[]>>({})
+  // Raw input text, so a field can be cleared while typing; parsed when sent.
+  const [paramInputs, setParamInputs] = useState<Record<string, Record<string, string>>>({})
+  // The settings the server actually used for the results on screen.
+  const [backtestRun, setBacktestRun] = useState<{
+    startDate: string
+    endDate: string
+    initialCapital: number
+    feeBps: number
+    slippageBps: number
+    positionSizePercent: number
+  } | null>(null)
   const [selectedBacktestSignals, setSelectedBacktestSignals] = useState<TradeSignal[]>([])
 
   // -- Agent Data State --
@@ -191,6 +222,20 @@ export function StrategiesTab({ symbol: symbolProp }: StrategiesTabProps = {}) {
       setStateInURL({ symbol: selectedStock })
     }
   }, [selectedStock, symbolProp])
+
+  // Load each backtestable strategy's tunable parameters once.
+  useEffect(() => {
+    fetch('/api/backtest-technical')
+      .then((response) => readJson(response))
+      .then((data) => {
+        const defs: Record<string, StrategyParamDef[]> = {}
+        for (const entry of data?.strategies ?? []) {
+          if (Array.isArray(entry.params) && entry.params.length > 0) defs[entry.id] = entry.params
+        }
+        setStrategyParamDefs(defs)
+      })
+      .catch((error) => console.error('Failed to load strategy parameters', error))
+  }, [])
 
   // Load strategies on mount
   useEffect(() => {
@@ -331,6 +376,10 @@ export function StrategiesTab({ symbol: symbolProp }: StrategiesTabProps = {}) {
     setBacktestError(null)
     setBacktestSkipped([])
     setSelectedBacktestSignals([])
+    // Clear the previous run so a failed request never leaves stale results on screen.
+    setBacktestResults([])
+    setBacktestDataSource(null)
+    setBacktestRun(null)
 
     try {
       const response = await fetch('/api/backtest-technical', {
@@ -343,7 +392,24 @@ export function StrategiesTab({ symbol: symbolProp }: StrategiesTabProps = {}) {
           startDate: backtestParams.startDate,
           endDate: backtestParams.endDate,
           initialCapital: backtestParams.initialCapital,
+          feeBps: backtestParams.feeBps,
+          slippageBps: backtestParams.slippageBps,
+          positionSizePercent: backtestParams.positionSizePercent,
           strategyIds: selectedStrategies,
+          demoMode,
+          // Only numeric overrides for strategies in this run; blank fields use the default.
+          params: Object.fromEntries(
+            Object.entries(paramInputs)
+              .filter(([id]) => selectedStrategies.includes(id))
+              .map(([id, inputs]) => [
+                id,
+                Object.fromEntries(
+                  Object.entries(inputs)
+                    .map(([paramId, text]) => [paramId, parseFloat(text)] as const)
+                    .filter(([, value]) => Number.isFinite(value)),
+                ),
+              ]),
+          ),
         }),
       })
 
@@ -352,6 +418,15 @@ export function StrategiesTab({ symbol: symbolProp }: StrategiesTabProps = {}) {
       if (data.success) {
         setBacktestResults(data.results)
         setBacktestSkipped(data.skipped ?? [])
+        setBacktestDataSource(data.dataSource ?? null)
+        setBacktestRun({
+          startDate: data.startDate,
+          endDate: data.endDate,
+          initialCapital: data.initialCapital,
+          feeBps: data.feeBps,
+          slippageBps: data.slippageBps,
+          positionSizePercent: data.positionSizePercent,
+        })
       } else {
         setBacktestError(data.error || 'Backtest failed')
       }
@@ -752,6 +827,61 @@ export function StrategiesTab({ symbol: symbolProp }: StrategiesTabProps = {}) {
                     onChange={(e) => setBacktestParams({ ...backtestParams, initialCapital: parseInt(e.target.value) })}
                   />
                 </div>
+                <div>
+                  <Label htmlFor="feeBps" title="Commission per fill, in basis points of the fill's value (100 bps = 1%)">
+                    Fee (bps)
+                  </Label>
+                  <Input
+                    id="feeBps"
+                    type="number"
+                    min={0}
+                    max={500}
+                    value={backtestParams.feeBps}
+                    onChange={(e) => setBacktestParams({ ...backtestParams, feeBps: parseFloat(e.target.value) })}
+                  />
+                </div>
+                <div>
+                  <Label htmlFor="slippageBps" title="Price moved against you on every fill, in basis points">
+                    Slippage (bps)
+                  </Label>
+                  <Input
+                    id="slippageBps"
+                    type="number"
+                    min={0}
+                    max={500}
+                    value={backtestParams.slippageBps}
+                    onChange={(e) => setBacktestParams({ ...backtestParams, slippageBps: parseFloat(e.target.value) })}
+                  />
+                </div>
+                <div>
+                  <Label htmlFor="positionSizePercent" title="Share of available cash committed on each entry">
+                    Position size (%)
+                  </Label>
+                  <Input
+                    id="positionSizePercent"
+                    type="number"
+                    min={1}
+                    max={100}
+                    value={backtestParams.positionSizePercent}
+                    onChange={(e) => setBacktestParams({ ...backtestParams, positionSizePercent: parseFloat(e.target.value) })}
+                  />
+                </div>
+                <div className="flex items-end pb-2">
+                  <div className="flex items-center space-x-2">
+                    <Checkbox
+                      id="demoMode"
+                      checked={demoMode}
+                      onCheckedChange={(checked) => setDemoMode(checked === true)}
+                    />
+                    <label
+                      htmlFor="demoMode"
+                      className="text-sm font-medium leading-none cursor-pointer"
+                      title="Runs offline on daily bars recorded from Yahoo Finance for AAPL, MSFT and SPY, Jan 2022 to Dec 2024"
+                    >
+                      Demo data (offline: AAPL, MSFT, SPY 2022–2024)
+                    </label>
+                  </div>
+                </div>
               </div>
 
               <div>
@@ -786,6 +916,46 @@ export function StrategiesTab({ symbol: symbolProp }: StrategiesTabProps = {}) {
                   {selectedStrategies.length} strateg{selectedStrategies.length === 1 ? 'y' : 'ies'} selected
                 </div>
               </div>
+
+              {selectedStrategies.some((id) => strategyParamDefs[id]) && (
+                <div className="border rounded-lg p-4 space-y-4">
+                  <h3 className="text-sm font-semibold">Strategy parameters</h3>
+                  {selectedStrategies
+                    .filter((id) => strategyParamDefs[id])
+                    .map((id) => (
+                      <div key={id}>
+                        <div className="text-sm font-medium mb-2">
+                          {strategies.find((s) => s.id === id)?.name ?? id}
+                        </div>
+                        <div className="grid gap-3 md:grid-cols-3">
+                          {strategyParamDefs[id].map((param) => (
+                            <div key={param.id}>
+                              <Label htmlFor={`param-${id}-${param.id}`} className="text-xs">
+                                {param.label} ({param.min}–{param.max})
+                              </Label>
+                              <Input
+                                id={`param-${id}-${param.id}`}
+                                type="number"
+                                min={param.min}
+                                max={param.max}
+                                step={param.step ?? 'any'}
+                                placeholder={String(param.default)}
+                                value={paramInputs[id]?.[param.id] ?? String(param.default)}
+                                onChange={(e) => {
+                                  const text = e.target.value
+                                  setParamInputs((prev) => ({ ...prev, [id]: { ...(prev[id] ?? {}), [param.id]: text } }))
+                                }}
+                              />
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    ))}
+                  <p className="text-xs text-muted-foreground">
+                    Values outside a range are clamped to its nearest limit; a blank field uses the default.
+                  </p>
+                </div>
+              )}
 
               {backtestError && (
                 <div className="p-4 border border-red-500 bg-red-50 dark:bg-red-950 rounded-lg text-red-600 dark:text-red-400">
@@ -827,9 +997,26 @@ export function StrategiesTab({ symbol: symbolProp }: StrategiesTabProps = {}) {
 
               {backtestResults.length > 0 && (
                 <div className="border rounded-lg p-4">
-                  <h3 className="font-semibold mb-4">Backtest Results - {selectedStock}</h3>
+                  <div className="flex items-center gap-2 mb-4">
+                    <h3 className="font-semibold">Backtest Results - {selectedStock}</h3>
+                    {backtestDataSource === 'fixture' && (
+                      <Badge variant="secondary" className="text-xs" title="Daily bars recorded from Yahoo Finance and bundled with investing-backtest">
+                        Recorded demo data
+                      </Badge>
+                    )}
+                    {backtestDataSource === 'live' && (
+                      <Badge variant="outline" className="text-xs" title="Daily bars fetched from Yahoo Finance for this request">
+                        Live data: Yahoo Finance
+                      </Badge>
+                    )}
+                  </div>
                   <div className="text-sm text-muted-foreground mb-4">
-                    Period: {backtestParams.startDate} to {backtestParams.endDate} | Initial Capital: ${backtestParams.initialCapital.toLocaleString()}
+                    {backtestRun && (
+                      <>
+                        Period: {backtestRun.startDate} to {backtestRun.endDate} | Initial Capital: ${backtestRun.initialCapital.toLocaleString()}
+                        {' '}| Fee {backtestRun.feeBps} bps, slippage {backtestRun.slippageBps} bps, position size {backtestRun.positionSizePercent}%
+                      </>
+                    )}
                     <br />
                     <span className="italic">Click on a strategy below to display buy/sell indicators on the chart above</span>
                     {selectedBacktestSignals.length > 0 && (

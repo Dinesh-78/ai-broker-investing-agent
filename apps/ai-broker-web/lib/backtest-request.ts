@@ -6,12 +6,17 @@
  * before any market data is fetched, so bad input gets a precise 400 instead of
  * a misleading upstream-fetch 500 or a silent `NaN` result.
  */
+import { COST_LIMITS, DEFAULT_COSTS } from 'investing-backtest'
 
 export const DEFAULT_INITIAL_CAPITAL = 100_000
 export const MAX_INITIAL_CAPITAL = 1_000_000_000_000
 export const MAX_STRATEGY_IDS = 100
-export const MAX_FEE_BPS = 1000 // 10%
-export const MAX_SLIPPAGE_BPS = 1000 // 10%
+// Cost limits come from the engine that applies them, so the API cannot accept
+// a value the simulator would treat differently.
+export const MAX_FEE_BPS = COST_LIMITS.feeBps.max
+export const MAX_SLIPPAGE_BPS = COST_LIMITS.slippageBps.max
+export const MIN_POSITION_SIZE_PERCENT = COST_LIMITS.positionSizePct.min
+export const MAX_POSITION_SIZE_PERCENT = COST_LIMITS.positionSizePct.max
 
 export interface ValidBacktestRequest {
   symbol: string
@@ -23,6 +28,12 @@ export interface ValidBacktestRequest {
   slippageBps: number
   positionSizePercent: number
   demoMode: boolean
+  /**
+   * Strategy parameter overrides keyed by strategy id, then param id. The
+   * engine clamps each value to the strategy's declared range and ignores
+   * unknown param ids.
+   */
+  params: Record<string, Record<string, number>>
 }
 
 export type BacktestRequestValidation =
@@ -83,7 +94,7 @@ export function validateBacktestRequest(body: unknown): BacktestRequestValidatio
     else strategyIds = [...new Set(ids as string[])]
   }
 
-  let feeBps = 0
+  let feeBps = DEFAULT_COSTS.feeBps
   if (input.feeBps !== undefined) {
     const fee = input.feeBps
     if (typeof fee !== 'number' || !Number.isFinite(fee) || fee < 0)
@@ -93,7 +104,7 @@ export function validateBacktestRequest(body: unknown): BacktestRequestValidatio
     else feeBps = fee
   }
 
-  let slippageBps = 0
+  let slippageBps = DEFAULT_COSTS.slippageBps
   if (input.slippageBps !== undefined) {
     const slippage = input.slippageBps
     if (typeof slippage !== 'number' || !Number.isFinite(slippage) || slippage < 0)
@@ -103,15 +114,44 @@ export function validateBacktestRequest(body: unknown): BacktestRequestValidatio
     else slippageBps = slippage
   }
 
-  let positionSizePercent = 100
+  let positionSizePercent = DEFAULT_COSTS.positionSizePct
   if (input.positionSizePercent !== undefined) {
     const size = input.positionSizePercent
-    if (typeof size !== 'number' || !Number.isFinite(size) || size <= 0 || size > 100)
-      errors.push('positionSizePercent must be a number between 0 and 100')
+    if (
+      typeof size !== 'number' ||
+      !Number.isFinite(size) ||
+      size < MIN_POSITION_SIZE_PERCENT ||
+      size > MAX_POSITION_SIZE_PERCENT
+    )
+      errors.push(
+        `positionSizePercent must be a number between ${MIN_POSITION_SIZE_PERCENT} and ${MAX_POSITION_SIZE_PERCENT}`,
+      )
     else positionSizePercent = size
   }
 
   const demoMode = Boolean(input.demoMode)
+
+  const params: Record<string, Record<string, number>> = {}
+  if (input.params !== undefined) {
+    const isObject = (v: unknown): v is Record<string, unknown> =>
+      v !== null && typeof v === 'object' && !Array.isArray(v)
+    if (!isObject(input.params)) errors.push('params must be an object keyed by strategy id')
+    else {
+      for (const [strategyId, overrides] of Object.entries(input.params)) {
+        if (!isObject(overrides)) {
+          errors.push(`params.${strategyId} must be an object of numbers`)
+          continue
+        }
+        const values: Record<string, number> = {}
+        for (const [paramId, value] of Object.entries(overrides)) {
+          if (typeof value !== 'number' || !Number.isFinite(value))
+            errors.push(`params.${strategyId}.${paramId} must be a finite number`)
+          else values[paramId] = value
+        }
+        params[strategyId] = values
+      }
+    }
+  }
 
   if (errors.length > 0) return { ok: false, errors }
   return {
@@ -126,6 +166,7 @@ export function validateBacktestRequest(body: unknown): BacktestRequestValidatio
       slippageBps,
       positionSizePercent,
       demoMode,
+      params,
     },
   }
 }

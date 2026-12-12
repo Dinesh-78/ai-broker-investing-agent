@@ -4,6 +4,10 @@ import { NextResponse } from 'next/server';
 import algoStrategies from 'investing-algo/algo-stategies/algo-strategies.json';
 import { BACKTESTABLE_STRATEGIES, CUSTOM_TECHNICAL_STRATEGIES } from '@/lib/technical-strategies';
 import { registeredSources } from 'investing-strategy-signals';
+import { TRADINGVIEW_PORT_IDS } from 'investing-backtest';
+
+// TradingView scripts with a TypeScript port in investing-backtest; the rest are listed only.
+const PORTED_TRADINGVIEW_IDS = new Set<string>(TRADINGVIEW_PORT_IDS);
 
 const CUSTOM_IDS = new Set<string>(CUSTOM_TECHNICAL_STRATEGIES.map(({ id }) => id));
 
@@ -68,11 +72,15 @@ const thirdPartyStrategies: CatalogStrategy[] = registeredSources.map(
 const scripts: CatalogStrategy[] = [
   ...builtinStrategies,
   ...thirdPartyStrategies,
-  ...(algoStrategies as AlgoStrategy[]).map((strategy) => ({
-    ...strategy,
-    provider: 'tradingview' as const,
-    backtestable: false,
-  })),
+  ...(algoStrategies as AlgoStrategy[]).map((strategy) => {
+    const ported = PORTED_TRADINGVIEW_IDS.has(strategy.url);
+    return {
+      ...strategy,
+      provider: 'tradingview' as const,
+      backtestable: ported,
+      ...(ported ? {} : { unsupportedReason: 'Not ported yet: this TradingView Pine script cannot be backtested here.' }),
+    };
+  }),
 ];
 
 export async function GET(request: Request) {
