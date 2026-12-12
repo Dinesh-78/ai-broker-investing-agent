@@ -2,10 +2,19 @@ import { checkAvailability, type Availability, type BacktestStrategy } from "./s
 import { hedgeFundTechnicals } from "./strategies/hedge-fund-technicals";
 import { indicatortsStrategies } from "./strategies/indicatorts";
 import { kalshiMomentum } from "./strategies/kalshi-momentum";
+import { tradingViewStrategies } from "./strategies/tradingview";
 import type { AssetClass } from "./types";
 
 /** Every strategy the backtest engine can run, built-in and third-party. */
-export const BACKTEST_CATALOG: BacktestStrategy[] = [...indicatortsStrategies, hedgeFundTechnicals, kalshiMomentum];
+export const BACKTEST_CATALOG: BacktestStrategy[] = [
+  ...indicatortsStrategies,
+  hedgeFundTechnicals,
+  kalshiMomentum,
+  ...tradingViewStrategies,
+];
+
+/** Ids of TradingView scripts in investing-algo that have a runnable port here. */
+export const TRADINGVIEW_PORT_IDS: readonly string[] = tradingViewStrategies.map((s) => s.id);
 
 export function getStrategy(id: string): BacktestStrategy | undefined {
   return BACKTEST_CATALOG.find((s) => s.id === id);

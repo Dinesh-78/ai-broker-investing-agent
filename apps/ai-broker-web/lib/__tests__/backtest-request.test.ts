@@ -15,6 +15,7 @@ const valid = {
   slippageBps: 0,
   positionSizePercent: 100,
   demoMode: false,
+  params: {},
 }
 
 function errorsOf(body: unknown): string[] {
@@ -39,12 +40,25 @@ describe('validateBacktestRequest', () => {
         endDate,
         initialCapital: DEFAULT_INITIAL_CAPITAL,
         strategyIds: [],
-        feeBps: 0,
-        slippageBps: 0,
+        // The engine's DEFAULT_COSTS, so an omitted field means realistic costs, not zero.
+        feeBps: 5,
+        slippageBps: 5,
         positionSizePercent: 100,
         demoMode: false,
+        params: {},
       },
     })
+  })
+
+  it('accepts per-strategy parameter overrides and rejects non-numeric ones', () => {
+    const overrides = { 'hedge-fund-technicals': { threshold: 0.3 }, 'yn4Tqapn-N1E-UTBOAT': { sensitivity: 2, atrPeriod: 14 } }
+    const result = validateBacktestRequest({ ...valid, params: overrides })
+    expect(result.ok && result.value.params).toEqual(overrides)
+
+    expect(errorsOf({ ...valid, params: [] })).toContain('params must be an object keyed by strategy id')
+    expect(errorsOf({ ...valid, params: { macd: 3 } })).toContain('params.macd must be an object of numbers')
+    expect(errorsOf({ ...valid, params: { macd: { fast: '12' } } })).toContain('params.macd.fast must be a finite number')
+    expect(errorsOf({ ...valid, params: { macd: { fast: Number.NaN } } })).toContain('params.macd.fast must be a finite number')
   })
 
   it('trims the symbol and dedupes strategy ids', () => {
@@ -111,13 +125,13 @@ describe('validateBacktestRequest', () => {
     })
 
     expect(errorsOf({ ...valid, feeBps: -1 })).toContain('feeBps must be a non-negative number')
-    expect(errorsOf({ ...valid, feeBps: 1001 })).toContain('feeBps must not exceed 1000')
+    expect(errorsOf({ ...valid, feeBps: 501 })).toContain('feeBps must not exceed 500')
 
     expect(errorsOf({ ...valid, slippageBps: -5 })).toContain('slippageBps must be a non-negative number')
-    expect(errorsOf({ ...valid, slippageBps: 1500 })).toContain('slippageBps must not exceed 1000')
+    expect(errorsOf({ ...valid, slippageBps: 501 })).toContain('slippageBps must not exceed 500')
 
-    expect(errorsOf({ ...valid, positionSizePercent: 0 })).toContain('positionSizePercent must be a number between 0 and 100')
-    expect(errorsOf({ ...valid, positionSizePercent: 120 })).toContain('positionSizePercent must be a number between 0 and 100')
-    expect(errorsOf({ ...valid, positionSizePercent: -10 })).toContain('positionSizePercent must be a number between 0 and 100')
+    expect(errorsOf({ ...valid, positionSizePercent: 0.5 })).toContain('positionSizePercent must be a number between 1 and 100')
+    expect(errorsOf({ ...valid, positionSizePercent: 120 })).toContain('positionSizePercent must be a number between 1 and 100')
+    expect(errorsOf({ ...valid, positionSizePercent: -10 })).toContain('positionSizePercent must be a number between 1 and 100')
   })
 })

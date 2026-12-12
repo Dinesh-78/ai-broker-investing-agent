@@ -8,6 +8,7 @@ import {
   TECHNICAL_STRATEGY_NAME_BY_ID,
 } from "@/lib/technical-strategies";
 import { registeredSources } from "investing-strategy-signals";
+import { TRADINGVIEW_PORT_IDS } from "investing-backtest";
 import { GET } from "../route";
 
 const request = (query = "") =>
@@ -41,7 +42,27 @@ describe("GET /api/strategies", () => {
     delete existingSummary.source;
     expect(
       strategies.find((strategy: { url: string }) => strategy.url === existing.url),
-    ).toEqual({ ...existingSummary, source: "", provider: "tradingview", backtestable: false });
+    ).toEqual({
+      ...existingSummary,
+      source: "",
+      provider: "tradingview",
+      backtestable: false,
+      unsupportedReason: expect.stringContaining("Not ported yet"),
+    });
+  });
+
+  it("marks only the TradingView scripts with a port in investing-backtest as backtestable", async () => {
+    const strategies = await (await GET(request())).json();
+    const runnable = strategies
+      .filter((s: { provider: string; backtestable: boolean }) => s.provider === "tradingview" && s.backtestable)
+      .map((s: { url: string }) => s.url)
+      .sort();
+    expect(runnable).toEqual([...TRADINGVIEW_PORT_IDS].sort());
+    // Every script that cannot run says why; the ported ones carry no reason.
+    for (const s of strategies.filter((x: { provider: string }) => x.provider === "tradingview")) {
+      if (s.backtestable) expect(s.unsupportedReason).toBeUndefined();
+      else expect(typeof s.unsupportedReason).toBe("string");
+    }
   });
 
   it("lists every third-party source with provenance and an honest backtest flag", async () => {

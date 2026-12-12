@@ -37,6 +37,23 @@ describe("simulate", () => {
     expect(result.finalValue).toBeCloseTo(10948.42099, 4);
   });
 
+  it("reports each round trip's net return after costs", () => {
+    const costs: CostModel = { feeBps: 10, slippageBps: 10, positionSizePct: 100 };
+    const result = simulate(barsFromCloses([100, 110, 99, 90]), [1, -1, 1, 0], 10000, costs);
+    expect(result.roundTripReturns).toHaveLength(2);
+    const [buy, sell] = result.trades;
+    const cost = buy.price * buy.shares + buy.fee;
+    const proceeds = sell.price * sell.shares - sell.fee;
+    expect(result.roundTripReturns[0]).toBeCloseTo(proceeds / cost - 1, 12);
+    expect(result.roundTripReturns[0]).toBeGreaterThan(0);
+    expect(result.roundTripReturns[1]).toBeLessThan(0);
+    expect(result.roundTripReturns.filter((r) => r > 0)).toHaveLength(result.winningTrades);
+  });
+
+  it("has no round trips when nothing fills", () => {
+    expect(simulate(barsFromCloses([100, 110]), [0, 0], 1000, NO_COSTS).roundTripReturns).toEqual([]);
+  });
+
   it("position size 50 % keeps half the cash", () => {
     const costs: CostModel = { ...NO_COSTS, positionSizePct: 50 };
     const result = simulate(barsFromCloses([100, 100]), [1, 0], 1000, costs);

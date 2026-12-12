@@ -69,4 +69,10 @@ export interface BacktestMetrics {
   /** Annualized Sharpe ratio of daily equity returns; null when undefined. */
   sharpeRatio: number | null;
   trades: Trade[];
+  /**
+   * Net return of each completed round trip, after fees and slippage:
+   * (sell proceeds - entry cost) / entry cost. Feeds per-trade statistics
+   * such as the forecaster trust score.
+   */
+  roundTripReturns: number[];
 }

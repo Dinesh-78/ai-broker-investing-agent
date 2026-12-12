@@ -1,6 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("investing-stocks", () => ({
+// Keep the real strategy evaluators (EMA crossover, BB + RSI, AEVCI) and stub
+// only the network fetch, so a new strategy export cannot silently drop out.
+vi.mock("investing-stocks", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("investing-stocks")>()),
   yahooFinance: {
     getHistorical: vi.fn(),
   },
@@ -8,6 +11,7 @@ vi.mock("investing-stocks", () => ({
 
 import { yahooFinance } from "investing-stocks";
 import { BACKTESTABLE_STRATEGIES } from "@/lib/technical-strategies";
+import { TRADINGVIEW_PORT_IDS } from "investing-backtest";
 import { POST } from "../route";
 
 const mockGetHistorical = yahooFinance.getHistorical as unknown as ReturnType<
@@ -108,5 +112,36 @@ describe("POST /api/backtest-technical with the real strategy library", () => {
 
     expect(result.totalReturnPercent).toBeGreaterThan(0);
     expect(result.sharpeRatio).toBeGreaterThan(0);
+  });
+
+  it("backtests the ported TradingView scripts by their script ids, offline in demo mode", async () => {
+    const response = await POST(
+      new Request("http://localhost/api/backtest-technical", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          symbol: "SPY",
+          startDate: "2023-01-01",
+          endDate: "2024-12-31",
+          strategyIds: [...TRADINGVIEW_PORT_IDS],
+          feeBps: 5,
+          slippageBps: 5,
+          demoMode: true,
+        }),
+      }) as never,
+    );
+    const body = await response.json();
+
+    expect(response.status).toBe(200);
+    expect(mockGetHistorical).not.toHaveBeenCalled();
+    expect(body.dataSource).toBe("fixture");
+    expect(body.skipped).toBeUndefined();
+    expect(body.results.map((r: { strategyId: string }) => r.strategyId).sort()).toEqual(
+      [...TRADINGVIEW_PORT_IDS].sort(),
+    );
+    for (const result of body.results) {
+      expect(result.strategyName).toContain("TradingView");
+      expect(result.totalTrades).toBeGreaterThan(0);
+    }
   });
 });
